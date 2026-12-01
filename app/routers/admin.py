@@ -1,135 +1,396 @@
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
-from pydantic import BaseModel
-from app.database import get_db
-from app.models import User, Payment, Student, SchoolClass, PaymentStatusEnum, RoleEnum
-from app.routers.auth import create_access_token, verify_password
+import csv
+import io
+from collections import defaultdict
 from datetime import datetime
+from decimal import Decimal
+from typing import Optional
 
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
+from fastapi.responses import FileResponse
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload
+
+from app.database import get_db
+from app.models import (
+    AcademicTerm,
+    FeeSchedule,
+    Payment,
+    PaymentPurposeEnum,
+    PaymentStatusEnum,
+    RoleEnum,
+    SchoolClass,
+    Student,
+    User,
+    VerificationMethodEnum,
+)
+from app.routers.auth import check_login, create_access_token, require_admin
+from app.schemas import (
+    AcademicTermCreate,
+    AdminLoginRequest,
+    BulkUploadSummary,
+    ClassCreate,
+    FeeUpsert,
+    RejectRequest,
+    StudentCreate,
+)
+from app.security import client_ip, login_throttle
+from app.services import ledger
+from app.services.ledger import FEE_PURPOSE, PaymentError, money
+from app.utils import normalize_phone, resolve_upload_path, sniff_mime
+
+# Public: only the login lives here. Everything else is in `protected`.
 router = APIRouter(prefix="/admin", tags=["Admin / Bursar"])
+protected = APIRouter(dependencies=[Depends(require_admin)])
 
-class AdminLoginRequest(BaseModel):
-    username: str
-    password: str
+MAX_BULK_ROWS = 2000
 
+
+# ---------------------------------------------------------------- auth
 @router.post("/login")
-def admin_login(credentials: AdminLoginRequest, db: Session = Depends(get_db)):
-    clean_user = credentials.username.strip().lower()
-    
-    user = db.query(User).filter(User.identifier == clean_user, User.role == RoleEnum.ADMIN).first()
-    if not user or not verify_password(credentials.password, user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid admin username or password."
-        )
+def admin_login(credentials: AdminLoginRequest, request: Request, db: Session = Depends(get_db)):
+    username = credentials.username.strip().lower()
+    key = f"admin:{client_ip(request)}:{username}"
+    login_throttle.check(key)
 
-    token = create_access_token(data={"sub": user.identifier, "role": "admin"})
-    return {"access_token": token, "token_type": "bearer", "role": "admin"}
+    user = (
+        db.query(User)
+        .filter(User.identifier == username, User.role.in_([RoleEnum.ADMIN, RoleEnum.BURSAR]))
+        .first()
+    )
+    if not check_login(user, credentials.password, db):
+        login_throttle.fail(key)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid admin username or password.")
 
-@router.get("/payments/pending")
-def get_pending_payments(db: Session = Depends(get_db)):
-    payments = db.query(Payment).filter(Payment.status == PaymentStatusEnum.PENDING).all()
-    
+    login_throttle.reset(key)
+    return {"access_token": create_access_token(user), "token_type": "bearer", "role": "admin"}
+
+
+# ---------------------------------------------------------------- payments
+def _payment_query(db: Session):
+    return db.query(Payment).options(joinedload(Payment.student).joinedload(Student.school_class))
+
+
+@protected.get("/payments/pending")
+def get_pending_payments(purpose: Optional[PaymentPurposeEnum] = None, db: Session = Depends(get_db)):
+    q = _payment_query(db).filter(Payment.status == PaymentStatusEnum.PENDING)
+    if purpose:
+        q = q.filter(Payment.purpose == purpose)
+    payments = q.order_by(Payment.created_at.asc()).all()
+
+    fees = ledger.load_fee_map(db)
+    totals = ledger.verified_totals_map(db, {p.student_id for p in payments})
+
     result = []
     for p in payments:
-        student_info = db.query(Student, SchoolClass)\
-            .join(SchoolClass, Student.class_id == SchoolClass.id)\
-            .filter(Student.id == p.student_id)\
-            .first()
-            
-        student, s_class = student_info if student_info else (None, None)
-        
-        term_fee = float(s_class.term_fee) if s_class and s_class.term_fee else 75000.00
-        
-        # Get all prior verified payments + this pending one to simulate balance after
-        all_student_payments = db.query(Payment).filter(Payment.student_id == p.student_id).all()
-        total_verified = sum(float(pay.amount_paid) for pay in all_student_payments if pay.status == PaymentStatusEnum.VERIFIED)
-        
-        # Outstanding balance remaining if this current pending payment gets approved
-        balance_after = max(0.0, term_fee - (total_verified + float(p.amount_paid)))
-
+        s = p.student
+        is_fee = p.purpose == FEE_PURPOSE
+        fee = fees.get((s.class_id, p.term_id, FEE_PURPOSE)) if is_fee else None
+        verified = totals.get((p.student_id, p.term_id, FEE_PURPOSE), Decimal("0"))
+        outstanding = max(Decimal("0"), fee - (verified + money(p.amount_paid))) if fee is not None else Decimal("0")
         result.append({
             "payment_id": p.id,
-            "student_name": student.full_name if student else "Unknown",
-            "admission_number": student.admission_number if student else "N/A",
-            "class_name": s_class.name if s_class else "Primary 1",
-            "term_fee": term_fee,
-            "total_verified": total_verified,
-            "outstanding_balance": float(balance_after),
+            "student_name": s.full_name,
+            "admission_number": s.admission_number,
+            "class_name": s.school_class.name,
+            "purpose": p.purpose.value,
+            "purpose_note": p.purpose_note,
+            "fee_configured": fee is not None if is_fee else None,
+            "term_fee": float(fee) if fee is not None else 0.0,
+            "total_verified": float(verified) if is_fee else 0.0,
+            "outstanding_balance": float(outstanding),  # balance if this payment is approved
             "amount_paid": float(p.amount_paid),
-            "proof_type": p.proof_type.value if hasattr(p.proof_type, "value") else str(p.proof_type),
+            "proof_type": p.proof_type.value,
             "bank_reference": p.bank_reference,
-            "proof_file_url": f"http://127.0.0.1:8000/{p.proof_file_url}" if p.proof_file_url else "",
-            "created_at": p.created_at.isoformat() if p.created_at else None
+            "proof_url": f"/admin/payments/{p.id}/proof",
+            "admin_notes": p.admin_notes,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
         })
     return result
 
-@router.get("/payments/history")
-def get_all_payments_history(db: Session = Depends(get_db)):
-    payments = db.query(Payment).order_by(Payment.created_at.desc()).all()
-    
+
+@protected.get("/payments/history")
+def get_all_payments_history(
+    purpose: Optional[PaymentPurposeEnum] = None,
+    status_filter: Optional[PaymentStatusEnum] = Query(None, alias="status"),
+    limit: int = Query(500, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+):
+    q = _payment_query(db)
+    if purpose:
+        q = q.filter(Payment.purpose == purpose)
+    if status_filter:
+        q = q.filter(Payment.status == status_filter)
+    payments = q.order_by(Payment.created_at.desc(), Payment.id.desc()).offset(offset).limit(limit).all()
+
+    fees = ledger.load_fee_map(db)
+    verified_rows = (
+        db.query(Payment.student_id, Payment.term_id, Payment.created_at, Payment.id, Payment.amount_paid)
+        .filter(
+            Payment.status == PaymentStatusEnum.VERIFIED,
+            Payment.purpose == FEE_PURPOSE,
+            Payment.student_id.in_({p.student_id for p in payments} or {-1}),
+        )
+        .all()
+    )
+    by_student_term = defaultdict(list)
+    for sid, tid, created, pid, amount in verified_rows:
+        by_student_term[(sid, tid)].append(((created or datetime.min, pid), money(amount)))
+
     result = []
     for p in payments:
-        student_info = db.query(Student, SchoolClass)\
-            .join(SchoolClass, Student.class_id == SchoolClass.id)\
-            .filter(Student.id == p.student_id)\
-            .first()
-            
-        student, s_class = student_info if student_info else (None, None)
-        term_fee = float(s_class.term_fee) if s_class and s_class.term_fee else 75000.00
-        
-        # Cumulative verified payments up to this specific transaction instance
-        prior_or_equal_payments = db.query(Payment).filter(
-            Payment.student_id == p.student_id,
-            Payment.created_at <= p.created_at
-        ).all()
-        
-        total_verified_at_time = sum(float(pay.amount_paid) for pay in prior_or_equal_payments if pay.status == PaymentStatusEnum.VERIFIED)
-        balance_after_payment = max(0.0, term_fee - total_verified_at_time)
-        is_cleared = balance_after_payment <= 0.0
-
+        s = p.student
+        is_fee = p.purpose == FEE_PURPOSE
+        fee = fees.get((s.class_id, p.term_id, FEE_PURPOSE)) if is_fee else None
+        balance_after = is_cleared = None
+        if is_fee and fee is not None:
+            marker = (p.created_at or datetime.min, p.id)
+            paid_by_then = sum((amt for m, amt in by_student_term[(p.student_id, p.term_id)] if m <= marker), Decimal("0"))
+            balance_after = max(Decimal("0"), fee - paid_by_then)
+            is_cleared = balance_after <= 0
         result.append({
             "payment_id": p.id,
-            "student_name": student.full_name if student else "Unknown",
-            "admission_number": student.admission_number if student else "N/A",
-            "class_name": s_class.name if s_class else "Primary 1",
-            "term_fee": term_fee,
-            "amount_paid": float(p.amount_paid) if p.amount_paid else 0.0,
-            "balance_after": float(balance_after_payment),
-            "is_cleared": bool(is_cleared),
-            "status": p.status.value if hasattr(p.status, "value") else str(p.status),
+            "student_name": s.full_name,
+            "admission_number": s.admission_number,
+            "class_name": s.school_class.name,
+            "purpose": p.purpose.value,
+            "purpose_note": p.purpose_note,
+            "term_fee": float(fee) if fee is not None else None,
+            "amount_paid": float(p.amount_paid),
+            "balance_after": float(balance_after) if balance_after is not None else None,
+            "is_cleared": is_cleared,
+            "status": p.status.value,
+            "verification_method": p.verification_method.value if p.verification_method else None,
             "receipt_number": p.receipt_number,
             "bank_reference": p.bank_reference,
-            "created_at": p.created_at.isoformat() if p.created_at else None
+            "admin_notes": p.admin_notes,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
         })
     return result
 
-@router.post("/payments/{payment_id}/verify")
-def verify_payment(payment_id: int, db: Session = Depends(get_db)):
-    payment = db.query(Payment).filter(Payment.id == payment_id).first()
+
+@protected.get("/payments/{payment_id}/proof")
+def get_payment_proof(payment_id: int, db: Session = Depends(get_db)):
+    payment = db.get(Payment, payment_id)
+    path = resolve_upload_path(payment.proof_file_url) if payment else None
+    if path is None:
+        raise HTTPException(status_code=404, detail="Proof file not found.")
+    with open(path, "rb") as fh:
+        mime = sniff_mime(fh.read(16)) or "application/octet-stream"
+    return FileResponse(path, media_type=mime, headers={"Cache-Control": "private, no-store"})
+
+
+@protected.post("/payments/{payment_id}/verify")
+def verify_payment(
+    payment_id: int,
+    allow_overpayment: bool = False,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    payment = db.get(Payment, payment_id)
     if not payment:
         raise HTTPException(status_code=404, detail="Payment record not found.")
+    try:
+        ledger.verify_payment(db, payment, admin=admin, method=VerificationMethodEnum.MANUAL,
+                              allow_overpayment=allow_overpayment)
+    except PaymentError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    return {"message": "Payment verified and approved successfully.", "receipt_number": payment.receipt_number}
 
-    if payment.status == PaymentStatusEnum.VERIFIED:
-        return {"message": "Payment is already verified."}
 
-    receipt_no = f"TTPS-RCP-{datetime.utcnow().strftime('%Y%m%d')}-{payment.id:04d}"
-
-    payment.status = PaymentStatusEnum.VERIFIED
-    payment.receipt_number = receipt_no
-    payment.verified_at = datetime.utcnow()
-    db.commit()
-
-    return {"message": "Payment verified and approved successfully.", "receipt_number": receipt_no}
-
-@router.post("/payments/{payment_id}/reject")
-def reject_property(payment_id: int, reason: str = "Invalid proof provided", db: Session = Depends(get_db)):
-    payment = db.query(Payment).filter(Payment.id == payment_id).first()
+@protected.post("/payments/{payment_id}/reject")
+def reject_payment(
+    payment_id: int,
+    body: RejectRequest,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    payment = db.get(Payment, payment_id)
     if not payment:
         raise HTTPException(status_code=404, detail="Payment record not found.")
-
-    payment.status = PaymentStatusEnum.REJECTED
-    payment.admin_notes = reason
-    db.commit()
-
+    try:
+        ledger.reject_payment(db, payment, admin=admin, reason=body.reason.strip())
+    except PaymentError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
     return {"message": "Payment rejected."}
+
+
+# ---------------------------------------------------------------- terms & fees
+@protected.get("/terms")
+def list_terms(db: Session = Depends(get_db)):
+    return [
+        {"id": t.id, "session_year": t.session_year, "term_name": t.term_name, "is_active": t.is_active}
+        for t in db.query(AcademicTerm).order_by(AcademicTerm.session_year.desc(), AcademicTerm.term_name)
+    ]
+
+
+@protected.post("/terms", status_code=status.HTTP_201_CREATED)
+def create_term(data: AcademicTermCreate, db: Session = Depends(get_db)):
+    exists = db.query(AcademicTerm).filter_by(session_year=data.session_year.strip(), term_name=data.term_name.strip()).first()
+    if exists:
+        raise HTTPException(status_code=409, detail="That term already exists.")
+    if data.is_active:
+        db.query(AcademicTerm).update({AcademicTerm.is_active: False})
+    term = AcademicTerm(session_year=data.session_year.strip(), term_name=data.term_name.strip(), is_active=data.is_active)
+    db.add(term)
+    db.commit()
+    return {"id": term.id, "message": "Term created."}
+
+
+@protected.post("/terms/{term_id}/activate")
+def activate_term(term_id: int, db: Session = Depends(get_db)):
+    term = db.get(AcademicTerm, term_id)
+    if not term:
+        raise HTTPException(status_code=404, detail="Term not found.")
+    db.query(AcademicTerm).update({AcademicTerm.is_active: False})
+    term.is_active = True
+    db.commit()
+    return {"message": f"{term.term_name} {term.session_year} is now the active term."}
+
+
+@protected.get("/fees")
+def list_fees(term_id: Optional[int] = None, db: Session = Depends(get_db)):
+    q = db.query(FeeSchedule).options(joinedload(FeeSchedule.school_class), joinedload(FeeSchedule.term))
+    if term_id:
+        q = q.filter(FeeSchedule.term_id == term_id)
+    return [
+        {"id": f.id, "class_name": f.school_class.name, "term_id": f.term_id,
+         "term": f"{f.term.term_name} {f.term.session_year}", "purpose": f.purpose.value, "amount": float(f.amount)}
+        for f in q.order_by(FeeSchedule.term_id, FeeSchedule.class_id, FeeSchedule.purpose)
+    ]
+
+
+@protected.put("/fees")
+def set_fee(data: FeeUpsert, db: Session = Depends(get_db)):
+    term = db.get(AcademicTerm, data.term_id) if data.term_id else ledger.get_active_term(db)
+    if not term:
+        raise HTTPException(status_code=400, detail="No such term. Create or activate a term first.")
+    s_class = _get_or_create_class(db, data.class_name)
+    row = db.query(FeeSchedule).filter_by(class_id=s_class.id, term_id=term.id, purpose=data.purpose).first()
+    if row:
+        row.amount = money(data.amount)
+    else:
+        db.add(FeeSchedule(class_id=s_class.id, term_id=term.id, purpose=data.purpose, amount=money(data.amount)))
+    db.commit()
+    return {"message": f"{data.purpose.value} for {s_class.name} ({term.term_name} {term.session_year}) set to ₦{money(data.amount):,.2f}."}
+
+
+@protected.delete("/fees/{fee_id}")
+def delete_fee(fee_id: int, db: Session = Depends(get_db)):
+    row = db.get(FeeSchedule, fee_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Fee not found.")
+    db.delete(row)
+    db.commit()
+    return {"message": "Fee cleared. Parents will see 'fee not set' for that class and term."}
+
+
+# ---------------------------------------------------------------- classes
+@protected.get("/classes")
+def list_classes(db: Session = Depends(get_db)):
+    counts = dict(db.query(Student.class_id, func.count(Student.id)).group_by(Student.class_id).all())
+    return [{"id": c.id, "name": c.name, "student_count": counts.get(c.id, 0)}
+            for c in db.query(SchoolClass).order_by(SchoolClass.name)]
+
+
+@protected.post("/classes", status_code=status.HTTP_201_CREATED)
+def create_class(data: ClassCreate, db: Session = Depends(get_db)):
+    name = data.name.strip()
+    if db.query(SchoolClass).filter(func.lower(SchoolClass.name) == name.lower()).first():
+        raise HTTPException(status_code=409, detail="That class already exists.")
+    s_class = SchoolClass(name=name)
+    db.add(s_class)
+    db.commit()
+    return {"id": s_class.id, "message": "Class added."}
+
+
+# ---------------------------------------------------------------- students
+def _get_or_create_class(db: Session, name: str) -> SchoolClass:
+    name = name.strip()
+    s_class = db.query(SchoolClass).filter(func.lower(SchoolClass.name) == name.lower()).first()
+    if not s_class:
+        s_class = SchoolClass(name=name)
+        db.add(s_class)
+        db.flush()
+    return s_class
+
+
+@protected.get("/students")
+def list_students(q: Optional[str] = None, limit: int = Query(200, ge=1, le=1000), db: Session = Depends(get_db)):
+    query = db.query(Student).options(joinedload(Student.school_class), joinedload(Student.user))
+    if q:
+        like = f"%{q.strip()}%"
+        query = query.filter(or_(Student.full_name.ilike(like), Student.admission_number.ilike(like)))
+    return [
+        {"id": s.id, "admission_number": s.admission_number, "full_name": s.full_name,
+         "class_name": s.school_class.name, "parent_phone": s.parent_phone, "has_account": s.user is not None}
+        for s in query.order_by(Student.full_name).limit(limit)
+    ]
+
+
+@protected.post("/students", status_code=status.HTTP_201_CREATED)
+def create_student(data: StudentCreate, db: Session = Depends(get_db)):
+    if db.query(Student).filter(func.lower(Student.admission_number) == data.admission_number.strip().lower()).first():
+        raise HTTPException(status_code=409, detail="A student with that admission number already exists.")
+    s_class = _get_or_create_class(db, data.class_name)
+    student = Student(
+        admission_number=data.admission_number.strip(),
+        full_name=data.full_name.strip(),
+        class_id=s_class.id,
+        parent_phone=normalize_phone(data.parent_phone),
+        parent_email=(data.parent_email or "").strip() or None,
+    )
+    db.add(student)
+    db.commit()
+    return {"id": student.id, "message": "Student added."}
+
+
+@protected.post("/students/bulk", response_model=BulkUploadSummary)
+def bulk_upload_students(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    """CSV columns: admission_number, full_name, class_name, parent_phone, parent_email (optional)."""
+    raw = file.file.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise HTTPException(status_code=413, detail="CSV is too large (1 MB max).")
+    try:
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="Could not read the file. Save it as CSV (UTF-8).")
+
+    required = {"admission_number", "full_name", "class_name", "parent_phone"}
+    headers = {(h or "").strip().lower() for h in (reader.fieldnames or [])}
+    if not required <= headers:
+        raise HTTPException(status_code=400, detail=f"CSV must have the columns: {', '.join(sorted(required))}.")
+
+    total = inserted = skipped = 0
+    errors = []
+    seen = {a.lower() for (a,) in db.query(Student.admission_number).all()}
+    for line_no, row in enumerate(reader, start=2):
+        row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+        total += 1
+        if total > MAX_BULK_ROWS:
+            errors.append(f"Stopped at {MAX_BULK_ROWS} rows; split the file and upload the rest separately.")
+            break
+        missing = [c for c in required if not row.get(c)]
+        if missing:
+            errors.append(f"Line {line_no}: missing {', '.join(sorted(missing))}.")
+            continue
+        if row["admission_number"].lower() in seen:
+            skipped += 1
+            continue
+        s_class = _get_or_create_class(db, row["class_name"])
+        db.add(Student(
+            admission_number=row["admission_number"], full_name=row["full_name"], class_id=s_class.id,
+            parent_phone=normalize_phone(row["parent_phone"]), parent_email=row.get("parent_email") or None,
+        ))
+        seen.add(row["admission_number"].lower())
+        inserted += 1
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Upload failed because of a duplicate admission number. Nothing was saved.")
+    return BulkUploadSummary(total_rows=total, successful_inserts=inserted, skipped_duplicates=skipped, errors=errors)
+
+
+router.include_router(protected)

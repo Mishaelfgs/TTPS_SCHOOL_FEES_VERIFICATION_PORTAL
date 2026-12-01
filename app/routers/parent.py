@@ -1,203 +1,243 @@
-import os
-import shutil
-import joblib
-import pytesseract
-from PIL import Image
-from datetime import datetime
+import hashlib
+import uuid
+from decimal import Decimal
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
-from pydantic import BaseModel
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+
+from app.config import settings
 from app.database import get_db
-from app.models import User, Payment, Student, SchoolClass, AcademicTerm, PaymentStatusEnum, RoleEnum
-from app.routers.auth import get_current_user, verify_password, create_access_token, get_password_hash
+from app.models import (
+    Payment,
+    PaymentPurposeEnum,
+    PaymentStatusEnum,
+    ProofTypeEnum,
+    RoleEnum,
+    Student,
+    User,
+)
+from app.routers.auth import check_login, create_access_token, get_password_hash, require_parent
+from app.schemas import ParentLoginRequest, ParentRegisterRequest
+from app.security import client_ip, login_throttle, register_throttle
+from app.services import receipt_ai
+from app.services.ledger import fee_summary, get_active_term, money, notify
+from app.utils import EXTENSIONS, normalize_phone, sniff_mime, stored_path
 
 router = APIRouter(prefix="/parent", tags=["Parent Portal"])
 
-# Load the trained machine learning model on startup (fallback gracefully if not yet trained)
-try:
-    ml_model = joblib.load("receipt_classifier.pkl")
-except Exception:
-    ml_model = None
+CHUNK = 1024 * 1024
 
-class ParentLoginRequest(BaseModel):
-    child_name: str
-    password: str
 
-class ParentRegisterRequest(BaseModel):
-    child_name: str
-    parent_phone: str
-    class_name: str
-    term_name: str  # Added term dropdown selection support
-    password: str
+def _find_student(db: Session, admission_number: str) -> Optional[Student]:
+    return db.query(Student).filter(func.lower(Student.admission_number) == admission_number.strip().lower()).first()
+
 
 @router.post("/login")
-def parent_login(credentials: ParentLoginRequest, db: Session = Depends(get_db)):
-    clean_name = credentials.child_name.strip()
-    user = db.query(User).filter(User.identifier.ilike(clean_name), User.role == RoleEnum.PARENT).first()
-    
-    if not user or not verify_password(credentials.password, user.password_hash):
+def parent_login(credentials: ParentLoginRequest, request: Request, db: Session = Depends(get_db)):
+    key = f"parent:{client_ip(request)}:{credentials.admission_number.strip().lower()}"
+    login_throttle.check(key)
+
+    student = _find_student(db, credentials.admission_number)
+    user = student.user if student else None
+    if user is not None and user.role != RoleEnum.PARENT:
+        user = None
+
+    if not check_login(user, credentials.password, db):
+        login_throttle.fail(key)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid admission number or password.")
+
+    login_throttle.reset(key)
+    return {
+        "access_token": create_access_token(user),
+        "token_type": "bearer",
+        "role": "parent",
+        "student_name": student.full_name,
+    }
+
+
+@router.post("/register", status_code=status.HTTP_201_CREATED)
+def parent_register(data: ParentRegisterRequest, request: Request, db: Session = Depends(get_db)):
+    """A parent can only claim a student the school has already added, by proving the phone number on file.
+
+    It never creates students and never changes an existing account's password.
+    """
+    key = f"register:{client_ip(request)}"
+    register_throttle.check(key)
+
+    student = _find_student(db, data.admission_number)
+    phone_ok = student is not None and normalize_phone(student.parent_phone) == normalize_phone(data.parent_phone)
+    if not phone_ok:
+        register_throttle.fail(key)
+        # Same message whether the admission number or the phone was wrong, so nobody can probe for valid numbers
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid child name or password."
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="We could not match those details. Check the admission number and the phone number the school has on file, or contact the bursar.",
         )
 
-    token = create_access_token(data={"sub": user.identifier, "role": "parent"})
-    return {"access_token": token, "token_type": "bearer"}
-
-@router.post("/register")
-def parent_register(data: ParentRegisterRequest, db: Session = Depends(get_db)):
-    clean_name = data.child_name.strip()
-    
-    student = db.query(Student).filter(Student.full_name.ilike(clean_name)).first()
-    
-    # Verify or create school class
-    s_class = db.query(SchoolClass).filter(SchoolClass.name.ilike(data.class_name.strip())).first()
-    if not s_class:
-        s_class = SchoolClass(name=data.class_name.strip(), term_fee=75000.00)
-        db.add(s_class)
-        db.commit()
-        db.refresh(s_class)
-
-    # Verify or find the selected academic term (falls back to active term if mismatch)
-    term = db.query(AcademicTerm).filter(AcademicTerm.term_name.ilike(data.term_name.strip())).first()
-    if not term:
-        term = db.query(AcademicTerm).filter(AcademicTerm.is_active == True).first()
-
-    if not student:
-        student = Student(
-            admission_number=f"TTPS/2026/{int(datetime.utcnow().timestamp())}"[-6:],
-            full_name=clean_name,
-            class_id=s_class.id,
-            parent_phone=data.parent_phone.strip()
+    if student.user is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account already exists for this student. Sign in instead, or ask the bursar to reset the password.",
         )
-        db.add(student)
-        db.commit()
-        db.refresh(student)
-    else:
-        # Update class if student already existed
-        student.class_id = s_class.id
-        db.commit()
 
-    user = db.query(User).filter(User.identifier.ilike(clean_name)).first()
-    hashed_pw = get_password_hash(data.password)
-
-    if user:
-        user.password_hash = hashed_pw
-        user.student_id = student.id
+    user = User(
+        identifier=student.admission_number,
+        password_hash=get_password_hash(data.password),
+        role=RoleEnum.PARENT,
+        student_id=student.id,
+    )
+    db.add(user)
+    try:
         db.commit()
-    else:
-        user = User(
-            identifier=clean_name,
-            password_hash=hashed_pw,
-            role=RoleEnum.PARENT,
-            student_id=student.id
-        )
-        db.add(user)
-        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="An account already exists for this student.")
 
-    return {"message": "Account registered/updated successfully."}
+    register_throttle.reset(key)
+    return {"message": "Account created successfully. You can now sign in."}
+
 
 @router.get("/balance")
-def get_parent_balance(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    student = db.query(Student).filter(Student.id == current_user.student_id).first()
-    if not student:
-        student = db.query(Student).filter(Student.full_name.ilike(current_user.identifier)).first()
-
+def get_parent_balance(db: Session = Depends(get_db), current_user: User = Depends(require_parent)):
+    student = db.get(Student, current_user.student_id) if current_user.student_id else None
     if not student:
         raise HTTPException(status_code=404, detail="Student profile not found.")
 
-    term = db.query(AcademicTerm).filter(AcademicTerm.is_active == True).first()
-    term_name = term.term_name if term else "First Term"
-    session_year = term.session_year if term else "2026/2027"
+    term = get_active_term(db)
+    summary = fee_summary(db, student, term)
 
-    s_class = db.query(SchoolClass).filter(SchoolClass.id == student.class_id).first()
-    total_term_fee = float(s_class.term_fee) if s_class and s_class.term_fee else 75000.00
-
-    payments = db.query(Payment).filter(Payment.student_id == student.id).order_by(Payment.created_at.desc()).all()
-    total_verified_paid = sum(float(p.amount_paid) for p in payments if p.status == PaymentStatusEnum.VERIFIED)
-    outstanding_balance = max(0.0, total_term_fee - total_verified_paid)
-
-    recent_payments = [{
-        "id": p.id,
-        "amount_paid": float(p.amount_paid),
-        "status": p.status.value if hasattr(p.status, "value") else str(p.status),
-        "bank_reference": p.bank_reference,
-        "receipt_number": p.receipt_number,
-        "admin_notes": p.admin_notes,
-        "created_at": p.created_at.isoformat() if p.created_at else None
-    } for p in payments]
+    q = db.query(Payment).filter(Payment.student_id == student.id)
+    if term:
+        q = q.filter(Payment.term_id == term.id)
+    payments = q.order_by(Payment.created_at.desc()).limit(100).all()
 
     return {
         "full_name": student.full_name,
         "admission_number": student.admission_number,
-        "class_name": s_class.name if s_class else "Primary 1",
-        "current_term": term_name,
-        "session_year": session_year,
-        "total_term_fee": total_term_fee,
-        "total_verified_paid": total_verified_paid,
-        "outstanding_balance": outstanding_balance,
-        "recent_payments": recent_payments
+        "class_name": student.school_class.name,
+        "current_term": term.term_name if term else "No active term",
+        "session_year": term.session_year if term else "",
+        "fee_configured": summary["fee_configured"],
+        "total_term_fee": float(summary["total_fee"]),
+        "total_verified_paid": float(summary["verified_paid"]),
+        "outstanding_balance": float(summary["outstanding"]),
+        "recent_payments": [
+            {
+                "id": p.id,
+                "amount_paid": float(p.amount_paid),
+                "status": p.status.value,
+                "purpose": p.purpose.value,
+                "purpose_note": p.purpose_note,
+                "bank_reference": p.bank_reference,
+                "receipt_number": p.receipt_number,
+                "admin_notes": p.admin_notes if p.status == PaymentStatusEnum.REJECTED else None,
+                "created_at": p.created_at.isoformat() if p.created_at else None,
+            }
+            for p in payments
+        ],
     }
 
-@router.post("/upload-receipt")
+
+class _TooLarge(Exception):
+    pass
+
+
+@router.post("/upload-receipt", status_code=status.HTTP_201_CREATED)
 def upload_receipt(
-    amount: float = Form(...),
-    proof_type: str = Form(...),
-    bank_reference: Optional[str] = Form(None),
+    amount: Decimal = Form(..., gt=0, le=Decimal("50000000")),
+    proof_type: ProofTypeEnum = Form(...),
+    bank_reference: Optional[str] = Form(None, max_length=100),
+    purpose: PaymentPurposeEnum = Form(PaymentPurposeEnum.SCHOOL_FEES),
+    purpose_note: Optional[str] = Form(None, max_length=255),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_parent),
 ):
-    student = db.query(Student).filter(Student.id == current_user.student_id).first()
-    if not student:
-        student = db.query(Student).filter(Student.full_name.ilike(current_user.identifier)).first()
-
+    student = db.get(Student, current_user.student_id) if current_user.student_id else None
     if not student:
         raise HTTPException(status_code=404, detail="Student profile not found.")
-
-    term = db.query(AcademicTerm).filter(AcademicTerm.is_active == True).first()
+    term = get_active_term(db)
     if not term:
         raise HTTPException(status_code=400, detail="No active academic term found.")
 
-    os.makedirs("uploads/receipts", exist_ok=True)
-    file_path = f"uploads/receipts/{datetime.utcnow().timestamp()}_{file.filename}"
-    
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    purpose_note = (purpose_note or "").strip() or None
+    if purpose == PaymentPurposeEnum.OTHERS and not purpose_note:
+        raise HTTPException(status_code=422, detail="Please describe what this payment is for.")
+    if purpose != PaymentPurposeEnum.OTHERS:
+        purpose_note = None
 
-    # --- MACHINE LEARNING & OCR RECEIPT INSPECTION ---
-    ai_warning = None
-    if ml_model and file.content_type and file.content_type.startswith("image/"):
-        try:
-            img = Image.open(file_path)
-            extracted_text = pytesseract.image_to_string(img)
-            
-            prediction = ml_model.predict([extracted_text])[0]
-            probability = max(ml_model.predict_proba([extracted_text])[0])
+    reference = (bank_reference or "").strip() or None
+    if reference:
+        clash = db.query(Payment).filter(func.lower(Payment.bank_reference) == reference.lower()).first()
+        if clash:
+            raise HTTPException(
+                status_code=409,
+                detail="This bank reference has already been used for another payment. If you think this is a mistake, contact the bursar.",
+            )
 
-            if prediction == 0 and probability > 0.55:
-                ai_warning = f"⚠️ AI Flagged: Suspicious upload (Confidence: {probability:.2f}). May not be a valid receipt."
-        except Exception:
-            pass
-    # ------------------------------------------------
+    # ---- store the file: identified by content, random name, size-capped
+    head = file.file.read(16)
+    file.file.seek(0)
+    mime = sniff_mime(head)
+    if mime is None:
+        raise HTTPException(status_code=400, detail="Unsupported file. Upload a JPG, PNG or WEBP image, or a PDF.")
+
+    settings.receipts_dir.mkdir(parents=True, exist_ok=True)
+    final_path = settings.receipts_dir / f"{uuid.uuid4().hex}{EXTENSIONS[mime]}"
+    digest = hashlib.sha256()
+    size = 0
+    max_bytes = settings.MAX_UPLOAD_MB * 1024 * 1024
+    try:
+        with open(final_path, "wb") as out:
+            while chunk := file.file.read(CHUNK):
+                size += len(chunk)
+                if size > max_bytes:
+                    raise _TooLarge()
+                digest.update(chunk)
+                out.write(chunk)
+    except _TooLarge:
+        final_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=413, detail=f"File is too large. The limit is {settings.MAX_UPLOAD_MB} MB.")
+    file_hash = digest.hexdigest()
+
+    def discard(code: int, detail: str):
+        final_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=code, detail=detail)
+
+    if db.query(Payment.id).filter(
+        Payment.file_hash == file_hash,
+        Payment.status != PaymentStatusEnum.REJECTED,
+    ).first():
+        discard(409, "This receipt has already been submitted.")
+
+    # ---- soft AI check (images only); it flags, it does not block (yet)
+    ai_warning = receipt_ai.inspect_image(final_path).warning if mime.startswith("image/") else None
 
     payment = Payment(
         student_id=student.id,
         term_id=term.id,
-        amount_paid=amount,
+        amount_paid=money(amount),
         proof_type=proof_type,
-        bank_reference=bank_reference,
-        proof_file_url=file_path,
+        purpose=purpose,
+        purpose_note=purpose_note,
+        bank_reference=reference,
+        proof_file_url=stored_path(final_path),
+        file_hash=file_hash,
         status=PaymentStatusEnum.PENDING,
-        admin_notes=ai_warning
+        admin_notes=ai_warning,
     )
     db.add(payment)
-    db.commit()
-    db.refresh(payment)
+    try:
+        db.flush()
+        label = purpose_note if purpose == PaymentPurposeEnum.OTHERS else purpose.value.replace("_", " ").title()
+        notify(db, "NEW_PAYMENT", f"{student.full_name} submitted ₦{money(amount):,.2f} for {label}", payment.id)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        discard(409, "This receipt or bank reference has already been submitted.")
 
-    return {
-        "message": "Receipt uploaded successfully.", 
-        "payment_id": payment.id,
-        "ai_warning": ai_warning
-    }
+    db.refresh(payment)
+    return {"message": "Receipt uploaded successfully.", "payment_id": payment.id, "ai_warning": ai_warning}

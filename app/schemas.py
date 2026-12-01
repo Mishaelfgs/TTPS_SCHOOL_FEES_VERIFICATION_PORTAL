@@ -1,55 +1,61 @@
-from pydantic import BaseModel
-from decimal import Decimal
-from typing import Optional, List
 from datetime import datetime
+from decimal import Decimal
+from typing import List, Optional
 
-# --- Admin Schemas ---
+from pydantic import BaseModel, Field
+
+from app.models import PaymentPurposeEnum
+
+
+# --- Auth ---
+class AdminLoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=100)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class ParentLoginRequest(BaseModel):
+    admission_number: str = Field(min_length=1, max_length=50)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class ParentRegisterRequest(BaseModel):
+    admission_number: str = Field(min_length=1, max_length=50)
+    parent_phone: str = Field(min_length=7, max_length=20)
+    password: str = Field(min_length=8, max_length=128)
+
+
+# --- Admin ---
+class RejectRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=255)
+
+
 class AcademicTermCreate(BaseModel):
-    session_year: str
-    term_name: str
+    session_year: str = Field(min_length=4, max_length=20)
+    term_name: str = Field(min_length=3, max_length=20)
     is_active: bool = True
 
-class ClassFeeCreate(BaseModel):
-    name: str
-    term_fee: Decimal
+
+class StudentCreate(BaseModel):
+    admission_number: str = Field(min_length=1, max_length=50)
+    full_name: str = Field(min_length=2, max_length=100)
+    class_name: str = Field(min_length=1, max_length=50)
+    parent_phone: str = Field(min_length=7, max_length=20)
+    parent_email: Optional[str] = Field(default=None, max_length=100)
+
+
+class ClassCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+
+
+class FeeUpsert(BaseModel):
+    class_name: str = Field(min_length=1, max_length=50)
+    term_id: Optional[int] = None  # defaults to the active term
+    purpose: PaymentPurposeEnum = PaymentPurposeEnum.SCHOOL_FEES
+    amount: Decimal = Field(ge=0, le=Decimal("50000000"))
+
 
 class BulkUploadSummary(BaseModel):
     total_rows: int
     successful_inserts: int
     skipped_duplicates: int
     errors: List[str]
-
-# --- Auth Schemas ---
-class LoginRequest(BaseModel):
-    admission_number: str
-    password: str
-
-class TokenResponse(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
-    role: str
-    student_name: str
-
-# --- Payment & Balance Schemas ---
-class PaymentHistoryItem(BaseModel):
-    id: int
-    amount_paid: Decimal
-    proof_type: str
-    status: str
-    bank_reference: Optional[str] = None
-    receipt_number: Optional[str] = None
-    created_at: datetime
-
-    class Config:
-        from_attributes = True
-
-class StudentBalanceSummary(BaseModel):
-    admission_number: str
-    full_name: str
-    class_name: str
-    current_term: str
-    session_year: str
-    total_term_fee: Decimal
-    total_verified_paid: Decimal
-    outstanding_balance: Decimal
-    recent_payments: List[PaymentHistoryItem]

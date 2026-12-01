@@ -43,6 +43,24 @@ class ProofTypeEnum(str, enum.Enum):
     UNKNOWN = "UNKNOWN"
 
 
+class PaymentPurposeEnum(str, enum.Enum):
+    SCHOOL_FEES = "SCHOOL_FEES"
+    BOOKS = "BOOKS"
+    UNIFORM = "UNIFORM"
+    SPORTSWEAR = "SPORTSWEAR"
+    OTHERS = "OTHERS"
+
+
+class VerificationMethodEnum(str, enum.Enum):
+    MANUAL = "MANUAL"  # approved by a bursar/admin
+    GMAIL = "GMAIL"    # matched against a bank alert email
+
+
+def _enum_col(enum_cls):
+    """Portable enum column: stored as VARCHAR on SQLite and Postgres alike."""
+    return SAEnum(enum_cls, native_enum=False, length=20)
+
+
 class AcademicTerm(Base):
     __tablename__ = "academic_terms"
 
@@ -64,10 +82,10 @@ class SchoolClass(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
-    term_fee: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     students: Mapped[List["Student"]] = relationship(back_populates="school_class")
+    fees: Mapped[List["FeeSchedule"]] = relationship(back_populates="school_class", cascade="all, delete-orphan")
 
 
 class Student(Base):
@@ -116,5 +134,74 @@ class Payment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
+    # What the payment is for (school fees, books, uniform, ...)
+    purpose: Mapped[PaymentPurposeEnum] = mapped_column(
+        _enum_col(PaymentPurposeEnum),
+        default=PaymentPurposeEnum.SCHOOL_FEES,
+        server_default=PaymentPurposeEnum.SCHOOL_FEES.value,
+        nullable=False,
+        index=True,
+    )
+    purpose_note: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+
+    # Audit trail: who decided, when and how
+    verification_method: Mapped[Optional[VerificationMethodEnum]] = mapped_column(
+        _enum_col(VerificationMethodEnum), nullable=True
+    )
+    reviewed_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    # SHA-256 of the uploaded file, used to catch the same receipt being re-submitted
+    file_hash: Mapped[Optional[str]] = mapped_column(String(64), index=True, nullable=True)
+
     student: Mapped["Student"] = relationship(back_populates="payments")
     term: Mapped["AcademicTerm"] = relationship(back_populates="payments")
+
+
+class FeeSchedule(Base):
+    """Amount due for one purpose, for one class, in one term (set with the bursar)."""
+
+    __tablename__ = "fee_schedule"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    class_id: Mapped[int] = mapped_column(ForeignKey("classes.id", ondelete="CASCADE"), nullable=False, index=True)
+    term_id: Mapped[int] = mapped_column(ForeignKey("academic_terms.id", ondelete="CASCADE"), nullable=False, index=True)
+    purpose: Mapped[PaymentPurposeEnum] = mapped_column(_enum_col(PaymentPurposeEnum), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    school_class: Mapped["SchoolClass"] = relationship(back_populates="fees")
+    term: Mapped["AcademicTerm"] = relationship()
+
+    __table_args__ = (
+        UniqueConstraint("class_id", "term_id", "purpose", name="uq_fee_class_term_purpose"),
+    )
+
+
+class BankAlert(Base):
+    """A credit alert parsed from the school's bank emails (used by Gmail reconciliation)."""
+
+    __tablename__ = "bank_alerts"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    gmail_message_id: Mapped[str] = mapped_column(String(100), unique=True, index=True, nullable=False)
+    sender: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    reference: Mapped[Optional[str]] = mapped_column(String(100), index=True, nullable=True)
+    narration: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    received_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    matched_payment_id: Mapped[Optional[int]] = mapped_column(ForeignKey("payments.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Notification(Base):
+    """Events shown to the bursar (new payment, flagged upload, auto-verified, ...)."""
+
+    __tablename__ = "notifications"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(30), nullable=False)
+    message: Mapped[str] = mapped_column(String(255), nullable=False)
+    payment_id: Mapped[Optional[int]] = mapped_column(ForeignKey("payments.id", ondelete="CASCADE"), nullable=True)
+    is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
