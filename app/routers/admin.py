@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
@@ -11,6 +12,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
+from app.config import settings
 from app.database import get_db
 from app.models import (
     AcademicTerm,
@@ -35,7 +37,7 @@ from app.schemas import (
     StudentCreate,
 )
 from app.security import client_ip, login_throttle
-from app.services import ledger
+from app.services import ledger, receipt_ai
 from app.services.ledger import FEE_PURPOSE, PaymentError, money
 from app.utils import normalize_phone, resolve_upload_path, sniff_mime
 
@@ -71,6 +73,25 @@ def _payment_query(db: Session):
     return db.query(Payment).options(joinedload(Payment.student).joinedload(Student.school_class))
 
 
+def _receipt_check(p: Payment):
+    """What the automatic receipt check found, or None if it did not run."""
+    flags = json.loads(p.ai_flags) if p.ai_flags else []
+    if p.receipt_score is None and not flags:
+        return None
+    return {
+        "score": p.receipt_score,
+        "flags": flags,
+        "ocr_amount": float(p.ocr_amount) if p.ocr_amount is not None else None,
+        "ocr_reference": p.ocr_reference,
+    }
+
+
+@protected.get("/system/status")
+def system_status():
+    ok, message = receipt_ai.ocr_status()
+    return {"receipt_gate": settings.RECEIPT_GATE, "ocr_available": ok, "ocr_message": message}
+
+
 @protected.get("/payments/pending")
 def get_pending_payments(purpose: Optional[PaymentPurposeEnum] = None, db: Session = Depends(get_db)):
     q = _payment_query(db).filter(Payment.status == PaymentStatusEnum.PENDING)
@@ -104,6 +125,7 @@ def get_pending_payments(purpose: Optional[PaymentPurposeEnum] = None, db: Sessi
             "bank_reference": p.bank_reference,
             "proof_url": f"/admin/payments/{p.id}/proof",
             "admin_notes": p.admin_notes,
+            "receipt_check": _receipt_check(p),
             "created_at": p.created_at.isoformat() if p.created_at else None,
         })
     return result

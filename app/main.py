@@ -18,8 +18,9 @@ from app.models import (
 )
 from app.routers import admin, parent
 from app.routers.auth import get_password_hash
+from app.services import receipt_ai
 
-log = logging.getLogger("ttps")
+log = logging.getLogger("uvicorn.error")   # uvicorn always shows this one in the console
 
 
 def seed_database() -> None:
@@ -67,9 +68,16 @@ def seed_database() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     for line in run_migrations(engine):
-        log.warning("migration: %s", line)
+        log.info("migration: %s", line)
     settings.receipts_dir.mkdir(parents=True, exist_ok=True)
     seed_database()
+    ocr_ok, ocr_msg = receipt_ai.ocr_status(max_age=0)
+    if settings.RECEIPT_GATE == "off":
+        log.warning("RECEIPT GATE IS OFF (RECEIPT_GATE=off): uploads are not checked.")
+    elif not ocr_ok:
+        log.warning("RECEIPT GATE INACTIVE: %s", ocr_msg)
+    else:
+        log.info("Receipt gate: %s (%s)", settings.RECEIPT_GATE, ocr_msg)
     yield
 
 

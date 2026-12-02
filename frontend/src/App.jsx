@@ -268,7 +268,7 @@ export default function App() {
       <header className="bg-blue-900 text-white shadow-md print:hidden z-10">
         <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between">
           <div className="flex items-center space-x-3">
-            <img src="/ttps_logo.png" alt="Tender Treasures Private School logo" className="h-10 w-10 object-contain rounded-md p-0.5" />
+            <Building2 className="w-7 h-7 text-amber-400" />
             <div>
               <h1 className="font-bold text-lg leading-tight">Tender Treasures Private School</h1>
               <p className="text-xs text-blue-200">Fee Management & Verification Portal</p>

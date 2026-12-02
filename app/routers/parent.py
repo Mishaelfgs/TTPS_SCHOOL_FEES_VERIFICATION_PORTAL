@@ -1,10 +1,12 @@
 import hashlib
+import json
+import logging
 import uuid
 from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -27,6 +29,7 @@ from app.services.ledger import fee_summary, get_active_term, money, notify
 from app.utils import EXTENSIONS, normalize_phone, sniff_mime, stored_path
 
 router = APIRouter(prefix="/parent", tags=["Parent Portal"])
+log = logging.getLogger("ttps.upload")
 
 CHUNK = 1024 * 1024
 
@@ -213,8 +216,31 @@ def upload_receipt(
     ).first():
         discard(409, "This receipt has already been submitted.")
 
-    # ---- soft AI check (images only); it flags, it does not block (yet)
-    ai_warning = receipt_ai.inspect_image(final_path).warning if mime.startswith("image/") else None
+    # ---- receipt gate: refuse things that are not receipts, flag anything doubtful for the bursar
+    evaluation = None
+    if settings.RECEIPT_GATE != "off":
+        evaluation = receipt_ai.evaluate(final_path, mime, amount=money(amount), typed_reference=reference)
+        if evaluation.verdict == "block":
+            if settings.RECEIPT_GATE == "block":
+                log.info("Upload blocked (%s) for student %s", evaluation.block_code, student.admission_number)
+                discard(422, {"code": evaluation.block_code, "message": evaluation.block_message})
+            evaluation.flags.append(f"Would have been refused: {evaluation.block_message}")
+
+    detected = evaluation.reference if evaluation else None
+    final_reference = reference or detected            # a reference read off the receipt fills in when none was typed
+    keys = {k for k in (receipt_ai.reference_key(reference or ""), receipt_ai.reference_key(detected or "")) if k}
+    clash = db.query(Payment.id).filter(
+        Payment.status != PaymentStatusEnum.REJECTED,
+        or_(Payment.reference_key.in_(keys or {"-"}), Payment.ocr_reference == (detected or "-")),
+    ).first()
+    if not clash and final_reference and not reference:
+        clash = db.query(Payment.id).filter(func.lower(Payment.bank_reference) == final_reference.lower()).first()
+    if clash:
+        discard(409, "This transfer has already been submitted. If you think this is a mistake, contact the bursar.")
+
+    ocr_amount = None
+    if evaluation and evaluation.amounts:
+        ocr_amount = next((a for a in evaluation.amounts if abs(a - money(amount)) <= Decimal("0.01")), evaluation.amounts[0])
 
     payment = Payment(
         student_id=student.id,
@@ -223,21 +249,26 @@ def upload_receipt(
         proof_type=proof_type,
         purpose=purpose,
         purpose_note=purpose_note,
-        bank_reference=reference,
+        bank_reference=final_reference,
+        reference_key=receipt_ai.reference_key(final_reference or "") or None,
         proof_file_url=stored_path(final_path),
         file_hash=file_hash,
         status=PaymentStatusEnum.PENDING,
-        admin_notes=ai_warning,
+        receipt_score=evaluation.score if evaluation else None,
+        ocr_amount=ocr_amount,
+        ocr_reference=detected,
+        ai_flags=evaluation.flags_json if evaluation else None,
     )
     db.add(payment)
     try:
         db.flush()
         label = purpose_note if purpose == PaymentPurposeEnum.OTHERS else purpose.value.replace("_", " ").title()
-        notify(db, "NEW_PAYMENT", f"{student.full_name} submitted ₦{money(amount):,.2f} for {label}", payment.id)
+        needs_look = " (flagged for a closer look)" if evaluation and evaluation.flags else ""
+        notify(db, "NEW_PAYMENT", f"{student.full_name} submitted ₦{money(amount):,.2f} for {label}{needs_look}", payment.id)
         db.commit()
     except IntegrityError:
         db.rollback()
         discard(409, "This receipt or bank reference has already been submitted.")
 
     db.refresh(payment)
-    return {"message": "Receipt uploaded successfully.", "payment_id": payment.id, "ai_warning": ai_warning}
+    return {"message": "Receipt uploaded successfully.", "payment_id": payment.id, "ai_warning": None}

@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     UPLOADS_ROOT: str = "uploads"
     MAX_UPLOAD_MB: int = 5
 
+    # Receipt gate: "block" refuses uploads that are not receipts, "flag_only" accepts
+    # everything but marks doubtful uploads for the bursar, "off" skips the check.
+    RECEIPT_GATE: str = "block"
+    # Full path to tesseract.exe if it is not on PATH (Windows default locations are tried automatically)
+    TESSERACT_CMD: Optional[str] = None
+
     @field_validator("JWT_SECRET_KEY")
     @classmethod
     def _strong_secret(cls, v: str) -> str:
@@ -35,6 +41,14 @@ class Settings(BaseSettings):
                 "JWT_SECRET_KEY must be at least 32 characters. Generate one with: "
                 'python -c "import secrets; print(secrets.token_urlsafe(48))"'
             )
+        return v
+
+    @field_validator("RECEIPT_GATE")
+    @classmethod
+    def _gate_mode(cls, v: str) -> str:
+        v = v.strip().lower()
+        if v not in {"block", "flag_only", "off"}:
+            raise ValueError('RECEIPT_GATE must be "block", "flag_only" or "off"')
         return v
 
     @property

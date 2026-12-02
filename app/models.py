@@ -4,6 +4,8 @@ from typing import Optional, List
 import enum
 
 from sqlalchemy import (
+    Float,
+    Text,
     String,
     Numeric,
     Boolean,
@@ -153,6 +155,13 @@ class Payment(Base):
 
     # SHA-256 of the uploaded file, used to catch the same receipt being re-submitted
     file_hash: Mapped[Optional[str]] = mapped_column(String(64), index=True, nullable=True)
+
+    # Receipt check (OCR): how receipt-like the upload looked, what was read from it, and why it was flagged
+    receipt_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    ocr_amount: Mapped[Optional[Decimal]] = mapped_column(Numeric(12, 2), nullable=True)
+    ocr_reference: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    reference_key: Mapped[Optional[str]] = mapped_column(String(64), index=True, nullable=True)  # normalised reference
+    ai_flags: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # JSON list of plain-English flags
 
     student: Mapped["Student"] = relationship(back_populates="payments")
     term: Mapped["AcademicTerm"] = relationship(back_populates="payments")
